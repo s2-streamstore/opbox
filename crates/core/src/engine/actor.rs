@@ -913,7 +913,7 @@ impl Engine {
     }
 
     pub async fn run(mut self, token: CancellationToken) -> eyre::Result<()> {
-        let timer = MuxTimer::<{ TimerEvent::VARIANT_COUNT }>::default();
+        let timer = MuxTimer::<{ TimerEvent::VARIANT_COUNT }>::new();
         tokio::pin!(timer);
 
         self.initialize_spy_namespace().await?;

@@ -1,7 +1,4 @@
-use crate::app::s2::{
-    append_session_error_is_connectivity, producer_error_is_connectivity,
-    request_error_is_connectivity,
-};
+use crate::app::s2::{append_error_is_connectivity, request_error_is_connectivity};
 use crate::log::codec;
 use crate::log::codec::{ObjectPointer, S2Package};
 use crate::log::encrypt::{self, CipherKey, NonceRng};
@@ -10,11 +7,10 @@ use crate::types::{DaemonWriterId, OutboxId, WorkspaceId};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesOrdered;
-use s2_sdk::append_session::AppendSessionConfig;
-use s2_sdk::batching::BatchingConfig;
-use s2_sdk::error::{AppendSessionError, ProducerError, RequestError};
-use s2_sdk::producer::{IndexedAppendAck, ProducerConfig};
-use s2_sdk::types::{AppendInput, AppendRecord, AppendRecordBatch, CreateStreamInput, Header};
+use s2_sdk::error::{AppendError, RequestError};
+use s2_sdk::producer::{ProducerConfig, RecordAck};
+use s2_sdk::session::AppendSessionConfig;
+use s2_sdk::types::{AppendInput, AppendRecord, CreateStreamInput, Header};
 use s2_sdk::{
     S2Basin,
     types::{AppendAck, StreamName},
@@ -36,7 +32,6 @@ mod tests {
     use super::*;
     use crate::crdt::types::{ObjectId, SharedMessage};
     use bytes::Bytes;
-    use s2_sdk::types::MeteredBytes;
 
     const S2_MAX_RECORD_METERED_BYTES: usize = 1024 * 1024;
 
@@ -69,7 +64,7 @@ mod tests {
 
         let encrypted = test_cipher().encrypt_record(record)?;
         assert!(encrypted.metered_bytes() <= S2_MAX_RECORD_METERED_BYTES);
-        AppendRecordBatch::try_from_iter([encrypted])?;
+        encrypted.validate()?;
         Ok(())
     }
 
@@ -94,11 +89,11 @@ mod tests {
         };
 
         assert!(pointer_record.metered_bytes() <= S2_MAX_RECORD_METERED_BYTES);
-        AppendRecordBatch::try_from_iter([pointer_record])?;
+        pointer_record.validate()?;
         for part in parts {
             let encrypted = test_cipher().encrypt_record(part)?;
             assert!(encrypted.metered_bytes() <= S2_MAX_RECORD_METERED_BYTES);
-            AppendRecordBatch::try_from_iter([encrypted])?;
+            encrypted.validate()?;
         }
         Ok(())
     }
@@ -113,16 +108,8 @@ impl WriterRunError {
         }
     }
 
-    fn from_append_session(error: AppendSessionError) -> Self {
-        if append_session_error_is_connectivity(&error) {
-            Self::Disconnected(error.to_string())
-        } else {
-            Self::Fatal(error.into())
-        }
-    }
-
-    fn from_producer(error: ProducerError) -> Self {
-        if producer_error_is_connectivity(&error) {
+    fn from_append(error: AppendError) -> Self {
+        if append_error_is_connectivity(&error) {
             Self::Disconnected(error.to_string())
         } else {
             Self::Fatal(error.into())
@@ -161,9 +148,9 @@ impl RecordCipher {
         // timestamps are intentionally unsupported: S2 assigns arrival time,
         // so encrypted and plaintext records order identically for
         // `clone --as-of`.
-        let mut new_record = AppendRecord::new(encrypted_body)?;
+        let mut new_record = AppendRecord::new(encrypted_body);
         if !headers.is_empty() {
-            new_record = new_record.with_headers(headers)?;
+            new_record = new_record.with_headers(headers);
         }
         Ok(new_record)
     }
@@ -179,7 +166,11 @@ impl LogWriterActor {
             .await
         {
             Ok(_) => Ok(()),
-            Err(RequestError::Server(err)) if err.code == "resource_already_exists" => Ok(()),
+            Err(RequestError::Server(err))
+                if err.code.as_deref() == Some("resource_already_exists") =>
+            {
+                Ok(())
+            }
             Err(err) => Err(err),
         }
     }
@@ -224,25 +215,26 @@ impl LogWriterActor {
             .map_err(WriterRunError::from_request)?;
         let stream = s2.stream(stream_name);
 
-        let session = stream.append_session(AppendSessionConfig::new());
+        let session = stream
+            .append_session(AppendSessionConfig::new())
+            .map_err(WriterRunError::from_append)?;
         let mut set = JoinSet::new();
 
         for (idx, part) in parts.into_iter().enumerate() {
             let part = cipher.encrypt_record(part).map_err(WriterRunError::fatal)?;
-            let batch = AppendRecordBatch::try_from_iter([part]).map_err(WriterRunError::fatal)?;
-            let input = AppendInput::new(batch).with_match_seq_num(idx as u64);
+            let input = AppendInput::new([part]).with_match_seq_num(idx as u64);
             let ticket = session
                 .submit(input)
                 .await
-                .map_err(WriterRunError::from_append_session)?;
+                .map_err(WriterRunError::from_append)?;
             set.spawn(ticket);
         }
 
         set.join_all()
             .await
             .into_iter()
-            .collect::<Result<Vec<AppendAck>, AppendSessionError>>()
-            .map_err(WriterRunError::from_append_session)?;
+            .collect::<Result<Vec<AppendAck>, AppendError>>()
+            .map_err(WriterRunError::from_append)?;
 
         Ok((outbox_id, pointer_record))
     }
@@ -296,12 +288,13 @@ impl LogWriterActor {
             .map_err(WriterRunError::from_request)?;
 
         let stream = self.basin.stream(main_stream_name);
-        let producer = stream.producer(
-            ProducerConfig::new()
-                .with_max_unacked_bytes(1024 * 1024 * 100)
-                .map_err(WriterRunError::fatal)?
-                .with_batching(BatchingConfig::new().with_linger(Duration::from_millis(5))),
-        );
+        let producer = stream
+            .producer(
+                ProducerConfig::new()
+                    .with_max_unacked_bytes(1024 * 1024 * 100)
+                    .with_linger(Duration::from_millis(5)),
+            )
+            .map_err(WriterRunError::from_append)?;
         self.resp_tx
             .send(LogWriterResponse::Connected)
             .map_err(WriterRunError::fatal)?;
@@ -309,7 +302,7 @@ impl LogWriterActor {
         let mut inflight = 0;
         let mut next_expected_outbox_id: Option<OutboxId> = None;
         let mut pending_appends: FuturesOrdered<
-            BoxFuture<'static, (OutboxId, Result<IndexedAppendAck, ProducerError>)>,
+            BoxFuture<'static, (OutboxId, Result<RecordAck, AppendError>)>,
         > = FuturesOrdered::new();
 
         loop {
@@ -322,7 +315,7 @@ impl LogWriterActor {
 
                 Some((outbox_id, res)) = pending_appends.next(), if !pending_appends.is_empty() => {
                     inflight -= 1;
-                    let _res = res.map_err(WriterRunError::from_producer)?;
+                    let _res = res.map_err(WriterRunError::from_append)?;
                     self.resp_tx.send(LogWriterResponse::Durable {
                         outbox_range: ..=outbox_id
                     }).map_err(WriterRunError::fatal)?;
@@ -345,8 +338,8 @@ impl LogWriterActor {
                             let ticket = producer
                                 .submit(pointer_record)
                                 .await
-                                .map_err(WriterRunError::from_producer)?;
-                            let f: BoxFuture<'static, (OutboxId, Result<IndexedAppendAck, ProducerError>)> = Box::pin(async move {
+                                .map_err(WriterRunError::from_append)?;
+                            let f: BoxFuture<'static, (OutboxId, Result<RecordAck, AppendError>)> = Box::pin(async move {
                                 (outbox_id, ticket.await)
                             });
                             pending_appends.push_back(f);
@@ -391,8 +384,8 @@ impl LogWriterActor {
                                     let ticket = producer
                                         .submit(record)
                                         .await
-                                        .map_err(WriterRunError::from_producer)?;
-                                    let f: BoxFuture<'static, (OutboxId, Result<IndexedAppendAck, ProducerError>)> = Box::pin(async move {
+                                        .map_err(WriterRunError::from_append)?;
+                                    let f: BoxFuture<'static, (OutboxId, Result<RecordAck, AppendError>)> = Box::pin(async move {
                                         (outbox_id, ticket.await)
                                     });
                                     pending_appends.push_back(f);

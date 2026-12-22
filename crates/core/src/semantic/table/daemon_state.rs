@@ -2,7 +2,7 @@ use crate::log::encrypt::CipherKey;
 use crate::log::types::SequenceNumber;
 use crate::types::{DaemonWriterId, OutboxId, WorkspaceId};
 use eyre::eyre;
-use s2_sdk::types::{AccountEndpoint, BasinEndpoint, BasinName, S2Endpoints};
+use s2_sdk::types::{BasinName, S2Endpoints};
 use std::ops::RangeTo;
 
 #[derive(Debug, Clone)]
@@ -91,11 +91,7 @@ fn validate_endpoint_pair(
 ) -> eyre::Result<()> {
     match (account_endpoint, basin_endpoint) {
         (Some(account_endpoint), Some(basin_endpoint)) => {
-            let account_endpoint = AccountEndpoint::new(account_endpoint)
-                .map_err(|err| eyre!("invalid daemon_state.s2_account_endpoint: {err}"))?;
-            let basin_endpoint = BasinEndpoint::new(basin_endpoint)
-                .map_err(|err| eyre!("invalid daemon_state.s2_basin_endpoint: {err}"))?;
-            S2Endpoints::new(account_endpoint, basin_endpoint)
+            let _ = S2Endpoints::new(account_endpoint, basin_endpoint)
                 .map_err(|err| eyre!("invalid daemon_state S2 endpoint pair: {err}"))?;
         }
         (Some(_), None) => {

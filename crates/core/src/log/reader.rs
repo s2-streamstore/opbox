@@ -1,6 +1,4 @@
-use crate::app::s2::{
-    read_error_is_connectivity, read_session_error_is_connectivity, request_error_is_connectivity,
-};
+use crate::app::s2::{read_error_is_connectivity, request_error_is_connectivity};
 use crate::crdt::types::SharedMessage;
 use crate::log::codec::{self, ObjectPointer};
 use crate::log::encrypt::{self, CipherKey};
@@ -9,14 +7,9 @@ use crate::log::types::{
 };
 use crate::types::WorkspaceId;
 use bytes::BytesMut;
-use futures::StreamExt;
 use s2_sdk::S2Basin;
-use s2_sdk::error::{ReadError, ReadSessionError, RequestError};
-use s2_sdk::types::ReadFrom::SeqNum;
-use s2_sdk::types::{
-    CreateStreamInput, Header, ReadBatch, ReadFrom, ReadInput, ReadLimits, ReadSessionConfig,
-    ReadStart, ReadStop, StreamName,
-};
+use s2_sdk::error::{ReadError, RequestError};
+use s2_sdk::types::{CreateStreamInput, Header, ReadBatch, ReadInput, ReadStart, StreamName};
 use std::str::FromStr;
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
@@ -33,14 +26,6 @@ enum ReaderRunError {
 impl ReaderRunError {
     fn from_request(error: RequestError) -> Self {
         if request_error_is_connectivity(&error) {
-            Self::Disconnected(error.to_string())
-        } else {
-            Self::Fatal(error.into())
-        }
-    }
-
-    fn from_read_session(error: ReadSessionError) -> Self {
-        if read_session_error_is_connectivity(&error) {
             Self::Disconnected(error.to_string())
         } else {
             Self::Fatal(error.into())
@@ -104,7 +89,11 @@ impl LogReaderActor {
             .await
         {
             Ok(_) => Ok(()),
-            Err(RequestError::Server(err)) if err.code == "resource_already_exists" => Ok(()),
+            Err(RequestError::Server(err))
+                if err.code.as_deref() == Some("resource_already_exists") =>
+            {
+                Ok(())
+            }
             Err(err) => Err(err),
         }
     }
@@ -132,17 +121,10 @@ impl LogReaderActor {
             .map_err(ReaderRunError::fatal)?;
         let stream = basin.stream(stream_name);
         let mut read_session = stream
-            .read_session(
-                ReadInput::new()
-                    .with_start(ReadStart::new().with_from(SeqNum(0)))
-                    .with_stop(
-                        ReadStop::new()
-                            .with_limits(ReadLimits::new().with_count(object_pointer.n_records)),
-                    ),
-                ReadSessionConfig::default(),
+            .read_batch_session(
+                ReadInput::new(ReadStart::SeqNum(0)).with_count(object_pointer.n_records as u64),
             )
-            .await
-            .map_err(ReaderRunError::from_read_session)?;
+            .map_err(ReaderRunError::from_read)?;
 
         let expected_size = usize::try_from(object_pointer.size_bytes).map_err(|_| {
             ReaderRunError::fatal(eyre::eyre!("multipart payload size does not fit usize"))
@@ -151,7 +133,7 @@ impl LogReaderActor {
         let mut record_count = 0usize;
 
         while let Some(batch) = read_session.next().await {
-            let ReadBatch { records, .. } = batch.map_err(ReaderRunError::from_read_session)?;
+            let ReadBatch { records, .. } = batch.map_err(ReaderRunError::from_read)?;
             for record in records {
                 record_count += 1;
                 let body = encrypt::decrypt(&encryption_key, &record.body)
@@ -248,18 +230,17 @@ impl LogReaderActor {
             .map_err(ReaderRunError::from_request)?;
         let stream = self.basin.stream(main_stream_name);
 
-        let mut read_input =
-            ReadInput::new().with_start(ReadStart::new().with_from(ReadFrom::SeqNum(start_at)));
+        let mut read_input = ReadInput::new(ReadStart::SeqNum(start_at));
         if let Some(stop) = self.stop {
-            let read_stop = match stop {
-                LogReadStop::UntilTimestampMs(until_ms) => ReadStop::new().with_until(..until_ms),
-            };
-            read_input = read_input.with_stop(read_stop);
+            match stop {
+                LogReadStop::UntilTimestampMs(until_ms) => {
+                    read_input = read_input.with_until(until_ms);
+                }
+            }
         }
         let mut batches = stream
-            .read_session(read_input, ReadSessionConfig::default())
-            .await
-            .map_err(ReaderRunError::from_read_session)?;
+            .read_batch_session(read_input)
+            .map_err(ReaderRunError::from_read)?;
         let mut next_sequence_number = start_at;
         self.event_tx
             .send(LogReaderEvent::Connected)
@@ -300,7 +281,7 @@ impl LogReaderActor {
                         }
                         return Err(ReaderRunError::fatal(eyre::eyre!("log reader read session ended")));
                     };
-                    let batch = batch.map_err(ReaderRunError::from_read_session)?;
+                    let batch = batch.map_err(ReaderRunError::from_read)?;
 
                     trace!(
                         record_count = batch.records.len(),
