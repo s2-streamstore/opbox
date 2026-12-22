@@ -28,12 +28,11 @@ use rand::SeedableRng;
 use s2_sdk::S2;
 use s2_sdk::error::RequestError;
 use s2_sdk::types::{
-    AccountEndpoint, BasinEndpoint, BasinName, CreateBasinInput, ListStreamsInput, ReadFrom,
-    ReadInput, ReadStart, RetryConfig, S2Config, S2Endpoints, StreamName,
+    BasinName, CreateBasinInput, ListStreamsInput, ReadInput, ReadStart, RetryConfig, S2Config,
+    S2Endpoints, StreamName,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::time::{Duration, SystemTime};
@@ -2470,9 +2469,7 @@ async fn multipart_object_stream_stats(
 ) -> Result<MultipartObjectStreamStats, Box<dyn std::error::Error>> {
     let basin_name: BasinName = SIM_BASIN.parse().map_err(io_err)?;
     let basin = sim_harness_s2_client().map_err(io_err)?.basin(basin_name);
-    let prefix = format!("{}/objects/", workspace_id.0)
-        .parse()
-        .map_err(io_err)?;
+    let prefix = format!("{}/objects/", workspace_id.0);
     let page = basin
         .list_streams(ListStreamsInput::new().with_prefix(prefix).with_limit(1000))
         .await
@@ -4089,7 +4086,7 @@ fn run_wrong_cipher_clone_workload(
 
         // Read a record (ciphertext) and try to decrypt with the wrong key.
         let output = stream
-            .read(ReadInput::new().with_start(ReadStart::new().with_from(ReadFrom::SeqNum(0))))
+            .read(ReadInput::new(ReadStart::SeqNum(0)))
             .await
             .map_err(io_err)?;
         let record = output
@@ -4147,16 +4144,11 @@ fn sim_s2_client() -> eyre::Result<S2> {
 // segment fails a whole attempt and the SDK's default 3 attempts can run out.
 // Bounded so an unreachable S2 fails the run instead of hanging it.
 fn sim_harness_s2_client() -> eyre::Result<S2> {
-    sim_s2_client_with_retry(
-        RetryConfig::new().with_max_attempts(NonZeroU32::new(100).expect("non-zero")),
-    )
+    sim_s2_client_with_retry(RetryConfig::new().with_max_attempts(100))
 }
 
 fn sim_s2_client_with_retry(retry: RetryConfig) -> eyre::Result<S2> {
-    let endpoints = S2Endpoints::new(
-        AccountEndpoint::new("http://s2-lite:80")?,
-        BasinEndpoint::new("http://s2-lite:80")?,
-    )?;
+    let endpoints = S2Endpoints::single("http://s2-lite:80")?;
 
     S2::new_with_connector(
         S2Config::new("ignored")
@@ -4172,7 +4164,11 @@ async fn ensure_basin_exists() -> Result<(), Box<dyn std::error::Error>> {
     let s2 = sim_harness_s2_client().map_err(io_err)?;
     match s2.create_basin(CreateBasinInput::new(basin_name)).await {
         Ok(_) => Ok(()),
-        Err(RequestError::Server(err)) if err.code == "resource_already_exists" => Ok(()),
+        Err(RequestError::Server(err))
+            if err.code.as_deref() == Some("resource_already_exists") =>
+        {
+            Ok(())
+        }
         Err(err) => Err(io_err(err)),
     }
 }

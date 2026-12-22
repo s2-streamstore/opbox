@@ -3,7 +3,7 @@ use aes_gcm::{Aes256Gcm, KeyInit};
 use bytes::Bytes;
 use fast32::base32::CROCKFORD_LOWER;
 use rand::rngs::StdRng;
-use rand::{RngCore, SeedableRng};
+use rand::{Rng, SeedableRng};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -104,9 +104,9 @@ impl NonceRng {
 pub fn encrypt(key: &CipherKey, nonce_rng: &NonceRng, plaintext: &[u8]) -> eyre::Result<Bytes> {
     let cipher = Aes256Gcm::new_from_slice(&key.0).expect("key is 32 bytes");
     let nonce_bytes = nonce_rng.next_nonce();
-    let nonce = aes_gcm::Nonce::from_slice(&nonce_bytes);
+    let nonce = aes_gcm::Nonce::from(nonce_bytes);
     let ciphertext = cipher
-        .encrypt(nonce, plaintext)
+        .encrypt(&nonce, plaintext)
         .map_err(|e| eyre::eyre!("encryption failed: {e}"))?;
     let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
     out.extend_from_slice(&nonce_bytes);
@@ -120,10 +120,13 @@ pub fn decrypt(key: &CipherKey, data: &[u8]) -> eyre::Result<Bytes> {
         return Err(eyre::eyre!("decryption failed: ciphertext too short"));
     }
     let (nonce_bytes, ciphertext) = data.split_at(NONCE_LEN);
-    let nonce = aes_gcm::Nonce::from_slice(nonce_bytes);
+    let nonce_array: [u8; NONCE_LEN] = nonce_bytes
+        .try_into()
+        .expect("nonce slice length checked above");
+    let nonce = aes_gcm::Nonce::from(nonce_array);
     let cipher = Aes256Gcm::new_from_slice(&key.0).expect("key is 32 bytes");
     let plaintext = cipher
-        .decrypt(nonce, ciphertext)
+        .decrypt(&nonce, ciphertext)
         .map_err(|_| eyre::eyre!("decryption failed (wrong key or corrupted data)"))?;
     Ok(Bytes::from(plaintext))
 }

@@ -35,9 +35,8 @@ use s2_sdk::{
     S2, S2Basin,
     error::RequestError,
     types::{
-        AccessTokenId, AccessTokenIdPrefix, AccessTokenMatcher, AccessTokenScopeInput,
-        AccountEndpoint, BasinEndpoint, BasinMatcher, BasinName, IssueAccessTokenInput,
-        ListAccessTokensInput, Operation, S2DateTime, StreamMatcher, StreamNamePrefix,
+        AccessTokenId, AccessTokenScope, BasinName, IssueAccessTokenInput, ListAccessTokensInput,
+        Operation, ResourceSet, S2Endpoints, Timestamp,
     },
 };
 use std::io::IsTerminal;
@@ -157,7 +156,7 @@ enum ShareCommand {
         id: Option<String>,
         /// Token expiration timestamp. Defaults to the issuer token's expiration.
         #[arg(long, value_name = "RFC3339")]
-        expires_at: Option<S2DateTime>,
+        expires_at: Option<Timestamp>,
         sync_root: Option<PathBuf>,
     },
 
@@ -812,18 +811,8 @@ fn share_token_id_from_arg(workspace_id: &WorkspaceId, value: &str) -> eyre::Res
         .map_err(|err| eyre::eyre!("invalid share token id {token_id:?}: {err}"))
 }
 
-fn share_token_id_prefix(workspace_id: &WorkspaceId) -> eyre::Result<AccessTokenIdPrefix> {
-    let prefix = share_token_prefix(workspace_id);
-    prefix
-        .parse()
-        .map_err(|err| eyre::eyre!("invalid share token prefix {prefix:?}: {err}"))
-}
-
-fn share_token_stream_prefix(workspace_id: &WorkspaceId) -> eyre::Result<StreamNamePrefix> {
-    let prefix = format!("{}/", workspace_id.0);
-    prefix
-        .parse()
-        .map_err(|err| eyre::eyre!("invalid workspace stream prefix {prefix:?}: {err}"))
+fn share_token_stream_prefix(workspace_id: &WorkspaceId) -> String {
+    format!("{}/", workspace_id.0)
 }
 
 fn share_id_from_token_id<'a>(workspace_id: &WorkspaceId, token_id: &'a str) -> &'a str {
@@ -832,17 +821,14 @@ fn share_id_from_token_id<'a>(workspace_id: &WorkspaceId, token_id: &'a str) -> 
         .unwrap_or(token_id)
 }
 
-fn share_token_expiration_text(expires_at: Option<S2DateTime>) -> String {
+fn share_token_expiration_text(expires_at: Option<Timestamp>) -> String {
     expires_at
         .map(|expires_at| expires_at.to_string())
         .unwrap_or_else(|| "none".to_string())
 }
 
-fn share_token_scope(
-    workspace_id: &WorkspaceId,
-    basin: &BasinName,
-) -> eyre::Result<AccessTokenScopeInput> {
-    Ok(AccessTokenScopeInput::from_ops([
+fn share_token_scope(workspace_id: &WorkspaceId, basin: &BasinName) -> AccessTokenScope {
+    AccessTokenScope::from_ops([
         Operation::GetBasinConfig,
         Operation::CreateStream,
         Operation::ListStreams,
@@ -851,11 +837,9 @@ fn share_token_scope(
         Operation::Append,
         Operation::Read,
     ])
-    .with_basins(BasinMatcher::Exact(basin.clone()))
-    .with_streams(StreamMatcher::Prefix(share_token_stream_prefix(
-        workspace_id,
-    )?))
-    .with_access_tokens(AccessTokenMatcher::None))
+    .with_basins(ResourceSet::Exact(basin.clone()))
+    .with_streams(ResourceSet::Prefix(share_token_stream_prefix(workspace_id)))
+    .with_access_tokens(ResourceSet::None)
 }
 
 fn share_token_management_error(
@@ -885,10 +869,10 @@ fn share_token_management_report(
 async fn issue_share_token(
     ctx: &ShareContext,
     share_id: &str,
-    expires_at: Option<S2DateTime>,
+    expires_at: Option<Timestamp>,
 ) -> eyre::Result<IssuedShareToken> {
     let token_id = share_token_id(&ctx.workspace_id, share_id)?;
-    let scope = share_token_scope(&ctx.workspace_id, &ctx.basin)?;
+    let scope = share_token_scope(&ctx.workspace_id, &ctx.basin);
     let mut input = IssueAccessTokenInput::new(token_id.clone(), scope);
     if let Some(expires_at) = expires_at {
         input = input.with_expires_at(expires_at);
@@ -934,7 +918,7 @@ async fn run_share(command: ShareCommand) -> eyre::Result<()> {
         ShareCommand::List { sync_root } => {
             let ctx = load_share_context(sync_root).await?;
             let s2 = s2_client_from_config(&ctx.connection)?;
-            let prefix = share_token_id_prefix(&ctx.workspace_id)?;
+            let prefix = share_token_prefix(&ctx.workspace_id);
             let page = s2
                 .list_access_tokens(
                     ListAccessTokensInput::new()
@@ -1930,11 +1914,16 @@ fn validate_config_value(key: ConfigKey, value: &str) -> eyre::Result<()> {
         }
         ConfigKey::AccessToken => {}
         ConfigKey::AccountEndpoint => {
-            AccountEndpoint::new(value)
+            let _ = S2Endpoints::single(value)
                 .map_err(|err| eyre::eyre!("invalid account-endpoint {value:?}: {err}"))?;
         }
         ConfigKey::BasinEndpoint => {
-            BasinEndpoint::new(value)
+            let account = if value.starts_with("http://") {
+                "http://example.invalid"
+            } else {
+                "https://example.invalid"
+            };
+            let _ = S2Endpoints::new(account, value)
                 .map_err(|err| eyre::eyre!("invalid basin-endpoint {value:?}: {err}"))?;
         }
         ConfigKey::DaemonLogLevel | ConfigKey::ClientLogLevel => {

@@ -1,13 +1,12 @@
 use crate::app::control::{DaemonWarning, StreamRetentionSummary};
 use crate::types::WorkspaceId;
 use eyre::eyre;
-use s2_sdk::error::{AppendSessionError, ProducerError, ReadError, ReadSessionError, RequestError};
+use s2_sdk::error::{AppendError, ReadError, RequestError, ServerError};
 use s2_sdk::types::{
-    AccountEndpoint, BasinConfig, BasinEndpoint, BasinName, CreateStreamInput, RetentionPolicy,
-    RetryConfig, S2Config, S2Endpoints, StreamConfig, StreamName,
+    BasinConfig, BasinName, CreateStreamInput, RetentionPolicy, RetryConfig, S2Config, S2Endpoints,
+    StreamConfig, StreamName,
 };
 use s2_sdk::{S2, S2Basin};
-use std::num::NonZeroU32;
 use std::str::FromStr;
 use tracing::warn;
 
@@ -67,13 +66,11 @@ impl S2ConnectionConfig {
 }
 
 pub fn s2_client_from_config(connection: &S2ConnectionConfig) -> eyre::Result<S2> {
-    let mut config = S2Config::new(&connection.access_token)
-        .with_retry(RetryConfig::new().with_max_attempts(NonZeroU32::new(5).unwrap()));
+    let mut config =
+        S2Config::new(&connection.access_token).with_retry(RetryConfig::new().with_max_attempts(5));
 
     match (&connection.account_endpoint, &connection.basin_endpoint) {
         (Some(account_endpoint), Some(basin_endpoint)) => {
-            let account_endpoint = AccountEndpoint::new(account_endpoint)?;
-            let basin_endpoint = BasinEndpoint::new(basin_endpoint)?;
             config = config.with_endpoints(S2Endpoints::new(account_endpoint, basin_endpoint)?);
         }
         (Some(_), None) => {
@@ -92,62 +89,71 @@ pub fn s2_client_from_config(connection: &S2ConnectionConfig) -> eyre::Result<S2
     Ok(S2::new(config)?)
 }
 
+fn server_error_is_connectivity(err: &ServerError) -> bool {
+    err.is_retryable()
+        || matches!(
+            err.code.as_deref(),
+            Some(
+                "client_hangup"
+                    | "hot_server"
+                    | "other"
+                    | "rate_limited"
+                    | "request_timeout"
+                    | "storage"
+                    | "transaction_conflict"
+                    | "unavailable"
+                    | "upstream_timeout"
+            )
+        )
+}
+
 #[allow(unreachable_patterns)]
 pub fn request_error_is_connectivity(error: &RequestError) -> bool {
     match error {
-        RequestError::Client(_) => true,
-        RequestError::Server(err) => matches!(
-            err.code.as_str(),
-            "client_hangup"
-                | "hot_server"
-                | "other"
-                | "rate_limited"
-                | "request_timeout"
-                | "storage"
-                | "transaction_conflict"
-                | "unavailable"
-                | "upstream_timeout"
-        ),
+        RequestError::Connect(_) | RequestError::ConnectionLost(_) | RequestError::Timeout(_) => {
+            true
+        }
+        RequestError::Server(err) => server_error_is_connectivity(err),
         RequestError::AccessTokenProvider(_) => error.is_retryable(),
-        RequestError::MalformedAccessToken(_) | RequestError::Validation(_) => false,
+        RequestError::Validation(_)
+        | RequestError::Protocol(_)
+        | RequestError::ClientClosed(_)
+        | RequestError::Aborted(_) => false,
         _ => false,
     }
 }
 
-pub fn read_session_error_is_connectivity(error: &ReadSessionError) -> bool {
-    error
-        .request_error()
-        .map(request_error_is_connectivity)
-        .unwrap_or_else(|| matches!(error, ReadSessionError::HeartbeatTimeout))
-}
-
+#[allow(unreachable_patterns)]
 pub fn read_error_is_connectivity(error: &ReadError) -> bool {
-    error
-        .request_error()
-        .is_some_and(request_error_is_connectivity)
-}
-
-pub fn append_session_error_is_connectivity(error: &AppendSessionError) -> bool {
-    error
-        .request_error()
-        .map(request_error_is_connectivity)
-        .unwrap_or_else(|| {
-            matches!(
-                error,
-                AppendSessionError::AckTimeout
-                    | AppendSessionError::ServerDisconnected
-                    | AppendSessionError::StreamClosedEarly
-            )
-        })
-}
-
-pub fn producer_error_is_connectivity(error: &ProducerError) -> bool {
     match error {
-        ProducerError::Append(error) => append_session_error_is_connectivity(error),
-        ProducerError::Validation(_)
-        | ProducerError::ProducerClosed
-        | ProducerError::ProducerClosing
-        | ProducerError::ProducerDropped => false,
+        ReadError::Connect(_) | ReadError::ConnectionLost(_) | ReadError::Timeout(_) => true,
+        ReadError::Server(err) => server_error_is_connectivity(err),
+        ReadError::AccessTokenProvider(_) => error.is_retryable(),
+        ReadError::ReadUnwritten(_)
+        | ReadError::Validation(_)
+        | ReadError::Protocol(_)
+        | ReadError::ClientClosed(_)
+        | ReadError::Aborted(_) => false,
+        _ => false,
+    }
+}
+
+#[allow(unreachable_patterns)]
+pub fn append_error_is_connectivity(error: &AppendError) -> bool {
+    match error {
+        AppendError::Connect(_) | AppendError::ConnectionLost(_) | AppendError::Timeout(_) => true,
+        AppendError::Server(err) => server_error_is_connectivity(err),
+        AppendError::IndefiniteAppend(err) => {
+            append_error_is_connectivity(err.final_attempt_error())
+        }
+        AppendError::SessionClosed(err) => err.failure().is_some_and(append_error_is_connectivity),
+        AppendError::AccessTokenProvider(_) => error.is_retryable(),
+        AppendError::SeqNumMismatch(_)
+        | AppendError::FencingTokenMismatch(_)
+        | AppendError::Validation(_)
+        | AppendError::Protocol(_)
+        | AppendError::ClientClosed(_)
+        | AppendError::Aborted(_) => false,
         _ => false,
     }
 }
@@ -188,7 +194,9 @@ pub async fn create_workspace_stream(
         .await
     {
         Ok(_) => Ok(()),
-        Err(RequestError::Server(err)) if err.code == "resource_already_exists" => {
+        Err(RequestError::Server(err))
+            if err.code.as_deref() == Some("resource_already_exists") =>
+        {
             Err(eyre!("workspace {} already exists", workspace_id.0))
         }
         Err(err) => Err(err.into()),
@@ -203,7 +211,7 @@ pub async fn ensure_workspace_stream_exists(
     let stream = s2_basin.stream(stream_name);
     match stream.check_tail().await {
         Ok(_) => Ok(()),
-        Err(ReadError::Request(RequestError::Server(err))) if err.code == "stream_not_found" => {
+        Err(ReadError::Server(err)) if err.code.as_deref() == Some("stream_not_found") => {
             Err(eyre!("workspace {} does not exist", workspace_id.0))
         }
         Err(err) => Err(err.into()),
@@ -220,7 +228,7 @@ pub async fn workspace_stream_retention_warning(
 }
 
 pub fn stream_config_retention_warning(config: &StreamConfig) -> Option<DaemonWarning> {
-    retention_warning_summary(config.retention_policy.as_ref())
+    retention_warning_summary(config.retention_policy())
         .map(|retention| DaemonWarning::OpsStreamRetentionNotInfinite { retention })
 }
 
@@ -234,9 +242,8 @@ pub async fn basin_default_stream_retention_warning(
 
 pub fn basin_config_retention_warning(config: &BasinConfig) -> Option<DaemonWarning> {
     let retention_policy = config
-        .default_stream_config
-        .as_ref()
-        .and_then(|config| config.retention_policy.as_ref());
+        .default_stream_config()
+        .and_then(StreamConfig::retention_policy);
 
     retention_warning_summary(retention_policy)
         .map(|retention| DaemonWarning::BasinDefaultStreamRetentionNotInfinite { retention })
@@ -247,7 +254,7 @@ fn retention_warning_summary(
 ) -> Option<StreamRetentionSummary> {
     match retention_policy {
         Some(RetentionPolicy::Infinite) => None,
-        Some(RetentionPolicy::Age(seconds)) => {
+        Some(RetentionPolicy::AgeSecs(seconds)) => {
             Some(StreamRetentionSummary::Age { seconds: *seconds })
         }
         Some(_) | None => Some(StreamRetentionSummary::Unspecified),
@@ -319,7 +326,7 @@ mod tests {
 
         assert_eq!(
             stream_config_retention_warning(
-                &StreamConfig::new().with_retention_policy(RetentionPolicy::Age(86_400))
+                &StreamConfig::new().with_retention_policy(RetentionPolicy::AgeSecs(86_400))
             ),
             Some(DaemonWarning::OpsStreamRetentionNotInfinite {
                 retention: StreamRetentionSummary::Age { seconds: 86_400 }
@@ -345,7 +352,7 @@ mod tests {
 
         assert_eq!(
             basin_config_retention_warning(&BasinConfig::new().with_default_stream_config(
-                StreamConfig::new().with_retention_policy(RetentionPolicy::Age(3_600))
+                StreamConfig::new().with_retention_policy(RetentionPolicy::AgeSecs(3_600))
             )),
             Some(DaemonWarning::BasinDefaultStreamRetentionNotInfinite {
                 retention: StreamRetentionSummary::Age { seconds: 3_600 }
